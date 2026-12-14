@@ -24,6 +24,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install --quiet -r requirements.txt
+      - run: python test_retry.py
       - id: try
         run: python retry.py
         env:

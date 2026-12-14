@@ -1,9 +1,13 @@
 """Keep asking Oracle for the Always Free A1 machine until a host is free.
 
-Runs inside one GitHub Actions job: tries every ~60 s for RUN_SECONDS, then exits so
-the next scheduled run carries on. Logs are public, so they never print IPs or OCIDs.
+One GitHub Actions run lasts ~RUN_SECONDS. Each ~30 s it asks the (cheap) capacity report
+about the next fault domain and launches there at once if a host is free; it also launches
+blind every 90-120 s, Oracle's measured LaunchInstance pace (~1 per 120 s per tenancy).
+Logs are public, so they never print IPs or OCIDs.
 """
+import itertools
 import os
+import random
 import sys
 import time
 
@@ -11,7 +15,12 @@ import oci
 
 NAME = os.environ.get("INSTANCE_NAME", "bb-workstation")
 RUN_SECONDS = int(os.environ.get("RUN_SECONDS", "270"))  # under the 5-minute schedule
-WAIT_FULL, WAIT_THROTTLED = 60, 180
+PROBE_GAP = (25, 35)            # seconds between capacity checks
+LAUNCH_GAP = (90, 120)          # seconds between blind launches (Rafboul1/Oracle_Grabber calibration)
+BACKOFF_START, BACKOFF_MAX = 60, 600
+CALM_TO_RESET = 2               # non-429 replies in a row before the backoff resets
+FAULT_DOMAINS = ["FAULT-DOMAIN-1", "FAULT-DOMAIN-2", "FAULT-DOMAIN-3"]
+SHAPE, OCPUS, MEMORY_GB = "VM.Standard.A1.Flex", 2, 12  # Always Free max since Aug 2026
 
 CFG = {
     "user": os.environ["OCI_USER"],
@@ -20,6 +29,8 @@ CFG = {
     "key_content": os.environ["OCI_KEY"],
     "region": os.environ["OCI_REGION"],
 }
+AD = os.environ["OCI_AD"]
+m = oci.core.models
 
 
 def output(key, value):
@@ -35,14 +46,25 @@ def existing(compute):
     return next((i for i in found if i.lifecycle_state not in ("TERMINATED", "TERMINATING")), None)
 
 
-def launch(compute):
-    m = oci.core.models
+def capacity(compute, fd):
+    """AVAILABLE / OUT_OF_HOST_CAPACITY / ..., from the capacity report for one fault domain."""
+    report = compute.create_compute_capacity_report(m.CreateComputeCapacityReportDetails(
+        compartment_id=CFG["tenancy"], availability_domain=AD,
+        shape_availabilities=[m.CreateCapacityReportShapeAvailabilityDetails(
+            instance_shape=SHAPE, fault_domain=fd,
+            instance_shape_config=m.CapacityReportInstanceShapeConfig(ocpus=OCPUS, memory_in_gbs=MEMORY_GB))],
+    )).data
+    return report.shape_availabilities[0].availability_status
+
+
+def launch(compute, fd):
     return compute.launch_instance(m.LaunchInstanceDetails(
-        availability_domain=os.environ["OCI_AD"],
+        availability_domain=AD,
+        fault_domain=fd,
         compartment_id=CFG["tenancy"],
         display_name=NAME,
-        shape="VM.Standard.A1.Flex",
-        shape_config=m.LaunchInstanceShapeConfigDetails(ocpus=2, memory_in_gbs=12),  # Always Free max since Aug 2026
+        shape=SHAPE,
+        shape_config=m.LaunchInstanceShapeConfigDetails(ocpus=OCPUS, memory_in_gbs=MEMORY_GB),
         source_details=m.InstanceSourceViaImageDetails(
             image_id=os.environ["OCI_IMAGE"],
             boot_volume_size_in_gbs=200,  # the whole Always Free block-storage allowance
@@ -52,9 +74,32 @@ def launch(compute):
     )).data
 
 
-def retryable(e):
-    # 429 = throttled, 5xx = "Out of host capacity" or a passing fault; any other 4xx is a real problem.
-    return e.status == 429 or e.status >= 500
+def classify(e):
+    """'capacity', 'throttled', 'transient', 'limit' or 'fatal'."""
+    if "capacity" in (e.message or "").lower():
+        return "capacity"  # OCI has also sent this as 400 InvalidParameter, not only 500
+    if e.status == 429:
+        return "throttled"
+    if e.status >= 500:
+        return "transient"
+    if e.code == "LimitExceeded":
+        return "limit"     # can arrive even though the instance was created
+    return "fatal"
+
+
+class Backoff:
+    def __init__(self):
+        self.wait, self.calm = BACKOFF_START, 0
+
+    def hit(self):
+        w = self.wait
+        self.wait, self.calm = min(self.wait * 2, BACKOFF_MAX), 0
+        return w
+
+    def ok(self):
+        self.calm += 1
+        if self.calm >= CALM_TO_RESET:
+            self.wait = BACKOFF_START
 
 
 def main():
@@ -67,27 +112,49 @@ def main():
         return 0
 
     deadline = time.time() + RUN_SECONDS
-    attempt = 0
-    while True:
-        attempt += 1
+    fds = itertools.cycle(FAULT_DOMAINS)
+    backoff = Backoff()
+    next_blind = time.time()  # first round launches straight away
+    probes = launches = 0
+    while time.time() < deadline:
+        fd = next(fds)
+        wait = random.uniform(*PROBE_GAP)
         try:
-            launch(compute)
-            print(f"attempt {attempt}: launched '{NAME}'.")
+            status = capacity(compute, fd)
+            probes += 1
+            backoff.ok()
+            if status != "AVAILABLE" and time.time() < next_blind:
+                time.sleep(min(wait, max(0, deadline - time.time())))
+                continue
+            launches += 1
+            why = "capacity report says AVAILABLE" if status == "AVAILABLE" else f"blind try ({status})"
+            next_blind = time.time() + random.uniform(*LAUNCH_GAP)
+            launch(compute, fd)
+            print(f"launch {launches} in {fd} ({why}): launched '{NAME}'.")
             output("done", "true")
             return 0
         except oci.exceptions.ServiceError as e:
-            if not retryable(e):
-                print(f"attempt {attempt}: stopping, Oracle said {e.status} {e.code}: {e.message}")
+            kind = classify(e)
+            if kind == "limit":
+                if existing(compute):
+                    print(f"{e.code} but '{NAME}' exists - done.")
+                    output("done", "true")
+                    return 0
+                print(f"stopping: {e.status} {e.code}: {e.message}")
                 return 1
-            wait = WAIT_THROTTLED if e.status == 429 else WAIT_FULL
-            print(f"attempt {attempt}: {e.status} {e.code} ({e.message}) - retry in {wait}s")
+            if kind == "fatal":
+                print(f"stopping: {e.status} {e.code}: {e.message}")
+                return 1
+            if kind == "throttled":
+                wait = backoff.hit()
+            else:
+                backoff.ok()
+            print(f"{fd} (launches so far {launches}): {e.status} {e.code} ({e.message}) - next in {int(wait)}s")
         except (oci.exceptions.RequestException, ConnectionError) as e:
-            wait = WAIT_FULL
-            print(f"attempt {attempt}: network error {type(e).__name__} - retry in {wait}s")
-        if time.time() + wait > deadline:
-            print("time is up for this run; the next scheduled run continues.")
-            return 0
-        time.sleep(wait)
+            print(f"network error {type(e).__name__} - next in {int(wait)}s")
+        time.sleep(min(wait, max(0, deadline - time.time())))
+    print(f"time is up for this run ({probes} capacity checks, {launches} launches); the next run continues.")
+    return 0
 
 
 if __name__ == "__main__":
