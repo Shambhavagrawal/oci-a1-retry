@@ -44,6 +44,12 @@ jobs:
           gh issue create --title "Oracle A1 machine is ready" \
             --body "bb-workstation exists. Find its public IP in the Oracle console (Compute > Instances). This workflow has disabled itself."
           gh workflow disable retry-a1
+      - name: No machine yet - start the next run now
+        # GitHub's cron is unreliable on new repos, so each run chains the next one.
+        if: success() && steps.try.outputs.done != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run retry-a1.yml --ref main -R ${{ github.repository }}
       - name: Stopped on an unexpected error - tell the owner and stop retrying
         if: failure()
         env:
