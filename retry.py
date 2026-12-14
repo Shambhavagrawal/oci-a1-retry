@@ -112,9 +112,12 @@ def main():
         return 0
 
     deadline = time.time() + RUN_SECONDS
-    fds = itertools.cycle(FAULT_DOMAINS)
+    start = random.randrange(len(FAULT_DOMAINS))  # runs restart often; don't always favour FD-1
+    fds = itertools.cycle(FAULT_DOMAINS[start:] + FAULT_DOMAINS[:start])
     backoff = Backoff()
-    next_blind = time.time()  # first round launches straight away
+    # The previous run launched about a minute ago, so the first blind launch waits a full gap;
+    # a capacity report saying AVAILABLE still launches at once.
+    next_blind = time.time() + random.uniform(*LAUNCH_GAP)
     probes = launches = 0
     while time.time() < deadline:
         fd = next(fds)
