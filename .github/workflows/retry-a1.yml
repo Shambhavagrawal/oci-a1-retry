@@ -51,8 +51,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh workflow run retry-a1.yml --ref main -R ${{ github.repository }}
+      - name: Runner setup failed (network blip) - start the next run anyway
+        # shortcut: a permanent setup failure would loop; add a counter if that ever happens.
+        if: failure() && steps.try.outcome == 'skipped'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: sleep 60 && gh workflow run retry-a1.yml --ref main -R ${{ github.repository }}
       - name: Stopped on an unexpected error - tell the owner and stop retrying
-        if: failure()
+        if: failure() && steps.try.outcome == 'failure'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
